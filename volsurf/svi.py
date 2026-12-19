@@ -10,6 +10,7 @@ from scipy.optimize import least_squares
 
 G_TOL = -1e-4        # density numerator below this counts as butterfly arbitrage
 CAL_TOL = 1e-6       # total variance falling by more than this counts as calendar arbitrage
+WIDE = np.linspace(-1.5, 1.5, 601)      # log-moneyness grid for the check beyond the quotes
 
 
 @dataclass(frozen=True)
@@ -156,12 +157,22 @@ class Surface:
         return np.sqrt(np.maximum((1 - f) * w0 + f * w1, 0) / T)
 
     def diagnostics(self):
-        """Per slice: lowest g, and the worst drop in total variance from shorter expiries."""
+        """Per slice: lowest g, and the worst drop in total variance from shorter expiries.
+
+        These cover the quoted strikes. `everywhere_ok` repeats both tests on the WIDE grid and
+        adds the wing condition b(1 + |rho|) <= 2.
+        """
         rows = []
+        highest = np.full(len(WIDE), -np.inf)
         for i, sl in enumerate(self.slices):
             grid = check_grid(sl.k_lo, sl.k_hi)
             gmin = float(sl.g(grid).min())
             drop = max(float(np.max(variance_floor(self.slices[:i], grid) - sl.w(grid))), 0.0)
+            w = sl.w(WIDE)
+            everywhere = (sl.g(WIDE).min() >= G_TOL and np.max(highest - w) <= CAL_TOL
+                          and sl.b * (1 + abs(sl.rho)) <= 2)
+            highest = np.maximum(highest, w)
             rows.append(dict(T=sl.T, min_g=gmin, butterfly_ok=gmin >= G_TOL,
-                             worst_var_drop=drop, calendar_ok=drop <= CAL_TOL))
+                             worst_var_drop=drop, calendar_ok=drop <= CAL_TOL,
+                             everywhere_ok=bool(everywhere)))
         return rows

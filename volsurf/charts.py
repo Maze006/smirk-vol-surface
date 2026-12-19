@@ -104,7 +104,7 @@ def _flat_layout(fig, F, ytitle):
 
 
 def smile_figure(r, i):
-    """Market vols and the SVI fit for the i-th expiry."""
+    """Market vols and the fitted curve for the i-th expiry."""
     g = r.points[r.points.expiry == r.slices.expiry[i]].sort_values("strike")
     sl, F = r.surface.slices[i], r.slices.forward[i]
     k = np.linspace(sl.k_lo, sl.k_hi, 200)
@@ -117,9 +117,9 @@ def smile_figure(r, i):
         customdata=np.stack([g.side, g.bid, g.ask, g.fair], -1),
         hovertemplate="%{x:g} %{customdata[0]}<br>Quote %{customdata[1]:.2f} / %{customdata[2]:.2f}"
                       "<br>Surface price %{customdata[3]:.2f}<br>IV %{y:.2f}%<extra></extra>")
-    fig.add_scatter(x=F * np.exp(k), y=sl.iv(k) * 100, mode="lines", name="SVI fit",
+    fig.add_scatter(x=F * np.exp(k), y=sl.iv(k) * 100, mode="lines", name=f"{r.model} fit",
                     line=dict(color=FIT, width=2),
-                    hovertemplate="Strike %{x:.1f}<br>SVI %{y:.2f}%<extra></extra>")
+                    hovertemplate="Strike %{x:.1f}<br>Fit %{y:.2f}%<extra></extra>")
     for flag, d in g[g.flag != ""].groupby("flag"):      # one label per kind, on the widest gap
         row = d.loc[d.edge_vol.idxmax()]
         text = flag if len(d) == 1 else f"{flag} ({len(d)} quotes)"

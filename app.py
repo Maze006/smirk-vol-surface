@@ -62,12 +62,17 @@ def choose_settings():
     lo, hi = sb.slider("Days to expiry", 1, 1100, (5, 800))
     spread = sb.slider("Widest spread used, % of mid", 5, 100, 50, 5)
     sb.header("Model")
-    free = sb.toggle("Keep the surface arbitrage-free", True,
-                     help="Penalises negative probabilities and total variance that falls with "
-                          "time. Turn off to see what an unconstrained fit does.")
+    model = sb.segmented_control(
+        "Surface", ["SVI", "SSVI"], default="SVI", required=True, key="model",
+        help="SVI fits each expiry closely and is checked for arbitrage where options are quoted. "
+             "SSVI fits less closely but is arbitrage-free at every strike.")
+    free = sb.toggle("Penalise arbitrage", True, disabled=model == "SSVI",
+                     help="SVI only. Pushes out negative probabilities and total variance that falls "
+                          "with time. Turn off to see an unconstrained fit. SSVI always enforces both.")
     edge = sb.slider("Smallest rich/cheap gap, vol points", 0.1, 3.0, 0.5, 0.1)
     fee = sb.number_input("Fee per contract, $", 0.0, 5.0, 0.65, 0.05)
-    return engine.Settings(min_dte=lo, max_dte=hi, max_rel_spread=spread / 100, arbitrage_free=free,
+    return engine.Settings(min_dte=lo, max_dte=hi, max_rel_spread=spread / 100,
+                           model=model, arbitrage_free=free,
                     min_vol_edge=edge / 100, fee_per_contract=fee)
 
 
@@ -92,19 +97,22 @@ st.caption(f"**{chain.symbol}** at {chain.spot:,.2f}. Quotes from "
 broken = int((~(r.slices.butterfly_ok & r.slices.calendar_ok)).sum())
 vol, days = atm_vol(r)
 rich, cheap = ((r.mispriced.flag == x).sum() for x in ("Rich", "Cheap"))
-cols = st.columns(4)
+cols = st.columns(5)
 cols[0].metric(f"At-the-money vol, {days:.0f} days", f"{vol:.1%}")
 cols[1].metric("Arbitrage after costs", len(r.arbitrage),
                help="Trades that lock in a profit buying at the ask, selling at the bid and paying fees.")
 cols[2].metric("Rich / cheap vs surface", f"{rich} / {cheap}",
                help="Quotes whose whole bid–ask range sits away from the fitted surface. A model "
                     "opinion, not a locked-in profit.")
-cols[3].metric("Expiries breaking no-arbitrage", f"{broken} of {len(r.slices)}",
-               help="Fitted slices with negative implied probability, or total variance below a "
-                    "shorter expiry's.")
+cols[3].metric("No-arb, as quoted", f"{len(r.slices) - broken} of {len(r.slices)}",
+               help="Expiries whose fitted curve has no negative implied probability, and no total "
+                    "variance below a shorter expiry's, across the strikes that were quoted.")
+cols[4].metric("No-arb, all strikes", f"{r.slices.everywhere_ok.sum()} of {len(r.slices)}",
+               help="The same tests from 22% to 448% of the forward (log-moneyness −1.5 to 1.5), far "
+                    "beyond any quote. SSVI passes by construction. SVI usually does not.")
 
 NOTES = {
-    "Implied vol": "Market quotes and the fitted SVI surface.",
+    "Implied vol": f"Market quotes and the fitted {r.model} surface.",
     "Local vol": "Dupire local volatility: the vol the surface implies at each future price and date. "
                  "Smoothed across neighbouring expiries.",
     "Gamma": "How fast delta changes per $1 move in the share price. It peaks at the money near expiry.",
@@ -169,14 +177,28 @@ with tab_rich:
             c: st.column_config.NumberColumn(format="%.2f")
             for c in ("Bid", "Ask", "Surface price", "Gap, vol points", "Gap, $ per contract")})
     st.caption("Measured from the near side of the spread. The gap must also exceed three times the "
-               "expiry's typical fitting error.")
+               "expiry's typical fitting error."
+               + (" SSVI fits less closely than SVI, so expect more flags here that are model error. "
+                  "Check them against SVI." if r.model == "SSVI" else ""))
 with tab_fit:
     s = r.slices
+    other = "SSVI" if r.model == "SVI" else "SVI"
+    if st.toggle(f"Compare with {other}", key="compare"):
+        _, o = run(source, replace(settings, model=other, arbitrage_free=True))
+        st.dataframe(pd.DataFrame([{
+            "Model": x.model, "Typical error, vol points": (x.points.mid_iv - x.points.svi_iv).pow(2).mean() ** .5 * 100,
+            "Quotes matched inside bid–ask %": x.points.svi_iv.between(x.points.bid_iv, x.points.ask_iv).mean() * 100,
+            "Arbitrage-free where quoted": f"{(x.slices.butterfly_ok & x.slices.calendar_ok).sum()} of {len(x.slices)}",
+            "Arbitrage-free everywhere": f"{x.slices.everywhere_ok.sum()} of {len(x.slices)}"} for x in (r, o)]),
+            hide_index=True, width="stretch", column_config={
+                "Typical error, vol points": st.column_config.NumberColumn(format="%.2f"),
+                "Quotes matched inside bid–ask %": st.column_config.NumberColumn(format="%.0f")})
     ok = {True: "OK", False: "Broken"}
     view = pd.DataFrame({"Expiry": s.expiry, "Days": s.dte, "Quotes": s.quotes, "Forward": s.forward,
                          "ATM vol %": s.atm_iv * 100, "RMSE, vol points": s.rmse * 100,
                          "Inside bid–ask %": s.inside_spread * 100,
                          "Butterfly": s.butterfly_ok.map(ok), "Calendar": s.calendar_ok.map(ok),
+                         "Every strike": s.everywhere_ok.map(ok),
                          "a": s.a, "b": s.b, "ρ": s.rho, "m": s.m, "σ": s.sigma})
     fmt = {c: "%.0f" for c in ("Days", "Inside bid–ask %")} | {
         c: "%.2f" for c in ("Forward", "ATM vol %", "RMSE, vol points")} | {

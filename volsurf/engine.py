@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from . import arbitrage, pricing
+from .ssvi import fit_ssvi
 from .svi import Surface, fit_slice
 
 MIN_POINTS = 8      # an SVI slice has 5 parameters
@@ -17,7 +18,8 @@ class Settings:
     min_bid: float = 0.05
     max_rel_spread: float = 0.5       # (ask - bid) / mid
     max_stdevs: float = 4.0           # fit strikes within this many at-the-money std devs
-    arbitrage_free: bool = True
+    model: str = "SVI"                # or "SSVI": looser fit, arbitrage-free at every strike
+    arbitrage_free: bool = True       # SVI only: penalise arbitrage within the quoted strikes
     fee_per_contract: float = 0.65
     min_vol_edge: float = 0.005       # smallest rich/cheap gap flagged, in vol
     noise_multiple: float = 3.0       # and it must exceed this many times the fit's own noise
@@ -32,6 +34,7 @@ class Result:
     mid_violations: int        # the same tests run on mid prices
     mispriced: pd.DataFrame    # quotes away from the fitted surface
     skipped: dict              # expiry -> reason
+    model: str
 
 
 def analyse(chain, cfg=Settings()):
@@ -48,27 +51,34 @@ def in_range(chain, cfg):
 
 
 def fit(chain, cfg):
-    """The slow part: implied vols and SVI slices. Returns (points, surface, table, skipped)."""
+    """The slow part: implied vols and the surface. Returns (points, surface, table, skipped)."""
     q = in_range(chain, cfg)
     points, forwards, skipped = implied_vols(chain, q, cfg)
-    slices, info = [], []
+    groups = []
     for expiry, g in points.groupby("expiry", sort=True):
         if len(g) < MIN_POINTS:
             skipped[expiry] = f"only {len(g)} usable quotes"
-            continue
-        half = (g.ask_iv - g.bid_iv).to_numpy() / 2
-        sl = fit_slice(g.k, g.mid_iv, half, g["T"].iloc[0], slices,
-                       cfg.arbitrage_free)
-        slices.append(sl)
+        else:
+            groups.append((expiry, g))
+    if not groups:
+        raise ValueError("No expiry has enough usable quotes. Loosen the quote filters.")
+    quotes = [(g["T"].iloc[0], g.k, g.mid_iv, (g.ask_iv - g.bid_iv).to_numpy() / 2) for _, g in groups]
+    if cfg.model == "SSVI":
+        surface = fit_ssvi(quotes)
+    else:
+        slices = []
+        for T, k, iv, half in quotes:
+            slices.append(fit_slice(k, iv, half, T, slices, cfg.arbitrage_free))
+        surface = Surface(slices)
+
+    info = []
+    for (expiry, g), sl in zip(groups, surface.slices):
         err = g.mid_iv - sl.iv(g.k)
         info.append(dict(expiry=expiry, dte=g.dte.iloc[0], quotes=len(g), forward=forwards[expiry],
                          atm_iv=float(sl.iv(0.0)), rmse=float(np.sqrt(np.mean(err ** 2))),
                          inside_spread=float(np.mean((sl.iv(g.k) >= g.bid_iv) & (sl.iv(g.k) <= g.ask_iv))),
                          noise=float(1.4826 * np.median(np.abs(err - np.median(err)))),
                          a=sl.a, b=sl.b, rho=sl.rho, m=sl.m, sigma=sl.s))
-    if not slices:
-        raise ValueError("No expiry has enough usable quotes. Loosen the quote filters.")
-    surface = Surface(slices)
     table = pd.DataFrame(info)
     table = pd.concat([table, pd.DataFrame(surface.diagnostics()).drop(columns="T")], axis=1)
     points = points[points.expiry.isin(table.expiry)].reset_index(drop=True)
@@ -85,7 +95,7 @@ def flag(chain, fitted, cfg):
     mids = arbitrage.find_arbitrage(live.assign(bid=mid, ask=mid), chain.spot, 0.0)
     points = flag_mispriced(points.copy(), table, surface.slices, chain.spot, cfg)
     flagged = points[points.flag != ""].sort_values("edge_vol", ascending=False, ignore_index=True)
-    return Result(points, surface, table, arb, len(mids), flagged, skipped)
+    return Result(points, surface, table, arb, len(mids), flagged, skipped, cfg.model)
 
 
 def implied_vols(chain, q, cfg):
